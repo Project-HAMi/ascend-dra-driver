@@ -20,7 +20,6 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	drapbv1 "k8s.io/kubelet/pkg/apis/dra/v1"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
 	"k8s.io/utils/ptr"
 
 	"github.com/Project-HAMi/hami-dra-driver/pkg/consts"
@@ -119,7 +118,7 @@ type DeviceState struct {
 	manager             *AscendManager
 	cdi                 *CDIHandler
 	allocatable         AllocatableDevices
-	checkpointManager   checkpointmanager.CheckpointManager
+	checkpoints         checkpointStore
 	vnpuManager         *VNPUManager
 	libvNPUHostPath     string
 }
@@ -161,18 +160,18 @@ func NewDeviceState(config *Config) (*DeviceState, error) {
 		return nil, fmt.Errorf("unable to create CDI spec file for common edits: %v", err)
 	}
 
-	checkpointManager, err := checkpointmanager.NewCheckpointManager(config.DriverPluginPath())
+	checkpoints, err := newCheckpointStore(config.DriverPluginPath())
 	if err != nil {
-		return nil, fmt.Errorf("unable to create checkpoint manager: %v", err)
+		return nil, err
 	}
 
 	state := &DeviceState{
-		manager:           manager,
-		cdi:               cdi,
-		allocatable:       allocatable,
-		checkpointManager: checkpointManager,
-		vnpuManager:       vnpuManager,
-		libvNPUHostPath:   defaultLibvNPUHostPath,
+		manager:         manager,
+		cdi:             cdi,
+		allocatable:     allocatable,
+		checkpoints:     checkpoints,
+		vnpuManager:     vnpuManager,
+		libvNPUHostPath: defaultLibvNPUHostPath,
 	}
 
 	if vnpuManager != nil {
@@ -183,35 +182,27 @@ func NewDeviceState(config *Config) (*DeviceState, error) {
 		})
 	}
 
-	checkpoints, err := state.checkpointManager.ListCheckpoints()
-	if err != nil {
-		return nil, fmt.Errorf("unable to list checkpoints: %v", err)
-	}
-
-	for _, c := range checkpoints {
-		if c == DriverPluginCheckpointFile {
-			checkpoint := newCheckpoint()
-			if err := state.checkpointManager.GetCheckpoint(DriverPluginCheckpointFile, checkpoint); err != nil {
-				return nil, fmt.Errorf("restore prepared claims: %w", err)
-			}
-			if checkpoint.V1 == nil {
-				return nil, fmt.Errorf("checkpoint has no prepared claim state")
-			}
-			state.setPreparedClaims(checkpoint.V1.PreparedClaims)
-			if vnpuManager != nil {
-				if err := CreatePredefinedDeviceClasses(vnpuManager); err != nil {
-					log.Printf("Failed to create predefined DeviceClasses: %v", err)
-				}
-			}
-			return state, nil
+	if _, err := os.Stat(filepath.Join(config.DriverPluginPath(), DriverPluginCheckpointFile)); err == nil {
+		checkpoint, err := state.getCheckpoint()
+		if err != nil {
+			return nil, fmt.Errorf("restore prepared claims: %w", err)
 		}
+		state.setPreparedClaims(checkpoint.PreparedClaims)
+		if vnpuManager != nil {
+			if err := CreatePredefinedDeviceClasses(vnpuManager); err != nil {
+				log.Printf("Failed to create predefined DeviceClasses: %v", err)
+			}
+		}
+		return state, nil
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("unable to stat checkpoint: %v", err)
 	}
 
-	checkpoint := newCheckpoint()
-	if err := state.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, checkpoint); err != nil {
+	checkpoint := newCheckpointState()
+	if err := state.putCheckpoint(checkpoint); err != nil {
 		return nil, fmt.Errorf("unable to sync to checkpoint: %v", err)
 	}
-	state.setPreparedClaims(checkpoint.V1.PreparedClaims)
+	state.setPreparedClaims(checkpoint.PreparedClaims)
 	if vnpuManager != nil {
 		go func() {
 			if err := CreatePredefinedDeviceClasses(vnpuManager); err != nil {
@@ -222,20 +213,81 @@ func NewDeviceState(config *Config) (*DeviceState, error) {
 	return state, nil
 }
 
+// PrepareResult is the outcome of preparing one claim.
+type PrepareResult struct {
+	Devices []*drapbv1.Device
+	Err     error
+}
+
 func (s *DeviceState) Prepare(claim *resourceapi.ResourceClaim) ([]*drapbv1.Device, error) {
+	r := s.PrepareClaims([]*resourceapi.ResourceClaim{claim})[string(claim.UID)]
+	return r.Devices, r.Err
+}
+
+// PrepareClaims prepares the claims of one kubelet call and records the newly
+// prepared ones with a single checkpoint write. If that write fails, all of
+// them are rolled back and fail.
+func (s *DeviceState) PrepareClaims(claims []*resourceapi.ResourceClaim) map[string]PrepareResult {
 	s.Lock()
 	defer s.Unlock()
 
+	results := make(map[string]PrepareResult, len(claims))
+	checkpoint, err := s.getCheckpoint()
+	if err != nil {
+		for _, claim := range claims {
+			results[string(claim.UID)] = PrepareResult{Err: fmt.Errorf("unable to sync from checkpoint: %v", err)}
+		}
+		return results
+	}
+	preparedClaims := checkpoint.PreparedClaims
+
+	var added []string
+	for _, claim := range claims {
+		claimUID := string(claim.UID)
+		existing := preparedClaims[claimUID] != nil
+		devices, err := s.prepareClaim(preparedClaims, claim)
+		results[claimUID] = PrepareResult{Devices: devices, Err: err}
+		if err == nil && !existing {
+			added = append(added, claimUID)
+		}
+	}
+	if len(added) == 0 {
+		s.setPreparedClaims(preparedClaims)
+		return results
+	}
+
+	if err := s.putCheckpoint(checkpoint); err != nil {
+		for _, claimUID := range added {
+			preparedDevices := preparedClaims[claimUID]
+			delete(preparedClaims, claimUID)
+			cdiErr := s.cdi.DeleteClaimSpecFile(claimUID)
+			unprepareErr := s.unprepareDevices(claimUID, preparedDevices)
+			if featuregates.Enabled(featuregates.HAMivNPUCore) {
+				_ = s.removeLibvNPUClaimLocalShmemDir(claimUID)
+			}
+			if cdiErr != nil || unprepareErr != nil {
+				results[claimUID] = PrepareResult{Err: fmt.Errorf(
+					"unable to sync to checkpoint: %v; rollback CDI: %v; rollback devices: %v",
+					err,
+					cdiErr,
+					unprepareErr,
+				)}
+				continue
+			}
+			results[claimUID] = PrepareResult{Err: fmt.Errorf("unable to sync to checkpoint: %v", err)}
+		}
+		return results
+	}
+	s.setPreparedClaims(preparedClaims)
+	return results
+}
+
+// prepareClaim prepares one claim and adds it to preparedClaims without
+// writing the checkpoint. On error nothing is left behind.
+func (s *DeviceState) prepareClaim(preparedClaims PreparedClaims, claim *resourceapi.ResourceClaim) ([]*drapbv1.Device, error) {
 	claimUID := string(claim.UID)
 
-	checkpoint := newCheckpoint()
-	if err := s.checkpointManager.GetCheckpoint(DriverPluginCheckpointFile, checkpoint); err != nil {
-		return nil, fmt.Errorf("unable to sync from checkpoint: %v", err)
-	}
-	preparedClaims := checkpoint.V1.PreparedClaims
-
 	if preparedClaims[claimUID] != nil {
-		s.setPreparedClaims(preparedClaims)
 		if featuregates.Enabled(featuregates.HAMivNPUCore) {
 			if _, ok := preparedCoreQuota(preparedClaims[claimUID]); !ok {
 				return nil, fmt.Errorf("claim %s has incompatible prepared core configuration; stop its workload and Unprepare before preparing again", claimUID)
@@ -279,62 +331,65 @@ func (s *DeviceState) Prepare(claim *resourceapi.ResourceClaim) ([]*drapbv1.Devi
 	}
 
 	preparedClaims[claimUID] = preparedDevices
-	if err := s.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, checkpoint); err != nil {
-		delete(preparedClaims, claimUID)
-		cdiErr := s.cdi.DeleteClaimSpecFile(claimUID)
-		unprepareErr := s.unprepareDevices(claimUID, preparedDevices)
-		if cdiErr != nil || unprepareErr != nil {
-			return nil, fmt.Errorf(
-				"unable to sync to checkpoint: %v; rollback CDI: %v; rollback devices: %v",
-				err,
-				cdiErr,
-				unprepareErr,
-			)
-		}
-		return nil, fmt.Errorf("unable to sync to checkpoint: %v", err)
-	}
 	keepLocalShmemDir = true
-	s.setPreparedClaims(preparedClaims)
-
-	return preparedClaims[claimUID].GetDevices(), nil
+	return preparedDevices.GetDevices(), nil
 }
 
 func (s *DeviceState) Unprepare(claimUID string) error {
+	return s.UnprepareClaims([]string{claimUID})[claimUID]
+}
+
+// UnprepareClaims unprepares the claims of one kubelet call and removes them
+// from the checkpoint with a single write.
+func (s *DeviceState) UnprepareClaims(claimUIDs []string) map[string]error {
 	s.Lock()
 	defer s.Unlock()
 
-	checkpoint := newCheckpoint()
-	if err := s.checkpointManager.GetCheckpoint(DriverPluginCheckpointFile, checkpoint); err != nil {
-		return fmt.Errorf("unable to sync from checkpoint: %v", err)
-	}
-	preparedClaims := checkpoint.V1.PreparedClaims
-	if preparedClaims[claimUID] == nil {
-		s.setPreparedClaims(preparedClaims)
-		if featuregates.Enabled(featuregates.HAMivNPUCore) {
-			return s.removeLibvNPUClaimLocalShmemDir(claimUID)
-		}
-		return nil
-	}
-
-	if err := s.unprepareDevices(claimUID, preparedClaims[claimUID]); err != nil {
-		return fmt.Errorf("unprepare failed: %v", err)
-	}
-
-	err := s.cdi.DeleteClaimSpecFile(claimUID)
+	results := make(map[string]error, len(claimUIDs))
+	checkpoint, err := s.getCheckpoint()
 	if err != nil {
-		return fmt.Errorf("unable to delete CDI spec file for claim: %v", err)
+		for _, claimUID := range claimUIDs {
+			results[claimUID] = fmt.Errorf("unable to sync from checkpoint: %v", err)
+		}
+		return results
 	}
+	preparedClaims := checkpoint.PreparedClaims
 
-	delete(preparedClaims, claimUID)
-	if err := s.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, checkpoint); err != nil {
-		return fmt.Errorf("unable to sync to checkpoint: %v", err)
+	var removed []string
+	for _, claimUID := range claimUIDs {
+		if preparedClaims[claimUID] == nil {
+			results[claimUID] = nil
+			continue
+		}
+		if err := s.unprepareDevices(claimUID, preparedClaims[claimUID]); err != nil {
+			results[claimUID] = fmt.Errorf("unprepare failed: %v", err)
+			continue
+		}
+		if err := s.cdi.DeleteClaimSpecFile(claimUID); err != nil {
+			results[claimUID] = fmt.Errorf("unable to delete CDI spec file for claim: %v", err)
+			continue
+		}
+		delete(preparedClaims, claimUID)
+		removed = append(removed, claimUID)
+	}
+	if len(removed) > 0 {
+		if err := s.putCheckpoint(checkpoint); err != nil {
+			for _, claimUID := range removed {
+				results[claimUID] = fmt.Errorf("unable to sync to checkpoint: %v", err)
+			}
+			return results
+		}
 	}
 	s.setPreparedClaims(preparedClaims)
 
 	if featuregates.Enabled(featuregates.HAMivNPUCore) {
-		return s.removeLibvNPUClaimLocalShmemDir(claimUID)
+		for _, claimUID := range claimUIDs {
+			if results[claimUID] == nil {
+				results[claimUID] = s.removeLibvNPUClaimLocalShmemDir(claimUID)
+			}
+		}
 	}
-	return nil
+	return results
 }
 
 func (s *DeviceState) prepareDevices(claim *resourceapi.ResourceClaim, localShmemDir string) (PreparedDevices, error) {
