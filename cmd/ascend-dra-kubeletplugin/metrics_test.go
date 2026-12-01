@@ -21,7 +21,6 @@ import (
 	resourceapi "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	drapb "k8s.io/kubelet/pkg/apis/dra/v1"
-	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
 	cdiapi "tags.cncf.io/container-device-interface/pkg/cdi"
 
 	"github.com/Project-HAMi/hami-dra-driver/internal/monitor"
@@ -50,21 +49,22 @@ func TestCoreCDIUsesPerCardRuntimeContract(t *testing.T) {
 func checkpointState(t *testing.T) (*DeviceState, PreparedDevices) {
 	t.Helper()
 	root := t.TempDir()
-	manager, err := checkpointmanager.NewCheckpointManager(root)
-	require.NoError(t, err)
 	cdi, err := NewCDIHandler(&Config{flags: &Flags{cdiRoot: filepath.Join(root, "cdi")}})
 	require.NoError(t, err)
 	edits, err := buildLibvNPUCDIContainerEdits(1<<30, 50, filepath.Join(root, "containers", "claim"))
 	require.NoError(t, err)
 	devices := PreparedDevices{{Device: drapb.Device{DeviceName: "npu-1-0", PoolName: "node"}, ContainerEdits: &cdiapi.ContainerEdits{ContainerEdits: edits}}}
-	cp := newCheckpoint()
-	cp.V1.PreparedClaims["claim"] = devices
-	require.NoError(t, manager.CreateCheckpoint(DriverPluginCheckpointFile, cp))
-	state := &DeviceState{checkpointManager: manager, cdi: cdi, libvNPUHostPath: root,
+	checkpoints, err := newCheckpointStore(root)
+	require.NoError(t, err)
+	cp := newCheckpointState()
+	cp.PreparedClaims["claim"] = devices
+	state := &DeviceState{cdi: cdi, libvNPUHostPath: root,
+		checkpoints: checkpoints,
 		allocatable: AllocatableDevices{"npu-1-0": resourceapi.Device{Name: "npu-1-0", Attributes: map[resourceapi.QualifiedName]resourceapi.DeviceAttribute{
 			consts.DeviceAttributePhysicalID: {IntValue: int64ptr(3)}, consts.DeviceAttributeUUID: {StringValue: strptr("uuid-3")},
 		}}}}
-	state.setPreparedClaims(cp.V1.PreparedClaims)
+	require.NoError(t, state.putCheckpoint(cp))
+	state.setPreparedClaims(cp.PreparedClaims)
 	return state, devices
 }
 
@@ -170,8 +170,8 @@ func TestClaimMetricLifetimesDoNotInterruptOtherClaims(t *testing.T) {
 	require.Error(t, err)
 	require.Equal(t, before, scrape())
 
-	manager := state.checkpointManager
-	state.checkpointManager = &failingCreateCheckpointManager{CheckpointManager: manager}
+	checkpoints := state.checkpoints
+	state.checkpoints = failingCheckpointStore{checkpoints}
 	claimC := allocatedClaim("c", "claim-c", "npu-0-0", nil)
 	claimC.Status.Allocation.Devices.Results[0].ConsumedCapacity = libvNPUConsumedCapacity("1Gi", 50)
 	_, err = state.Prepare(claimC)
@@ -179,7 +179,7 @@ func TestClaimMetricLifetimesDoNotInterruptOtherClaims(t *testing.T) {
 	require.Zero(t, state.metricsGeneration("claim-c"))
 	require.Equal(t, before, scrape())
 	err = state.Unprepare("claim-a")
-	state.checkpointManager = manager
+	state.checkpoints = checkpoints
 	require.ErrorContains(t, err, "injected checkpoint failure")
 	require.Equal(t, a, state.metricsGeneration("claim-a"))
 	require.Equal(t, b, state.metricsGeneration("claim-b"))
@@ -221,9 +221,9 @@ func TestLegacyPreparedClaimIsRejectedButCanBeUnprepared(t *testing.T) {
 	enableHAMivNPUCore(t)
 	state, devices := checkpointState(t)
 	devices[0].ContainerEdits.Env = append(devices[0].ContainerEdits.Env, "NPU_MEM_QUOTA=1024")
-	cp := newCheckpoint()
-	cp.V1.PreparedClaims["claim"] = devices
-	require.NoError(t, state.checkpointManager.CreateCheckpoint(DriverPluginCheckpointFile, cp))
+	cp := newCheckpointState()
+	cp.PreparedClaims["claim"] = devices
+	require.NoError(t, state.putCheckpoint(cp))
 	require.NoError(t, state.cdi.CreateClaimSpecFile("claim", devices))
 	_, err := state.Prepare(&resourceapi.ResourceClaim{ObjectMeta: metav1.ObjectMeta{UID: "claim"}})
 	require.ErrorContains(t, err, "incompatible prepared core")
