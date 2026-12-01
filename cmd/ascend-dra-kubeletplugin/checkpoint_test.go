@@ -17,12 +17,17 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
 
+	checkpointapi "github.com/Project-HAMi/dra-lib/api/checkpoint/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	resourceapi "k8s.io/api/resource/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/dynamic-resource-allocation/kubeletplugin"
 	drapbv1 "k8s.io/kubelet/pkg/apis/dra/v1"
 	cdiapi "tags.cncf.io/container-device-interface/pkg/cdi"
 	cdispec "tags.cncf.io/container-device-interface/specs-go"
@@ -93,4 +98,69 @@ func TestLegacyCheckpointMigrates(t *testing.T) {
 	again, err := os.ReadFile(path)
 	require.NoError(t, err)
 	assert.Equal(t, migrated, again)
+}
+
+type countingCheckpointStore struct {
+	checkpointStore
+	writes int
+}
+
+func (c *countingCheckpointStore) Write(cp *checkpointapi.Checkpoint) error {
+	c.writes++
+	return c.checkpointStore.Write(cp)
+}
+
+func TestKubeletCallWritesCheckpointOnce(t *testing.T) {
+	enableHAMivNPUCore(t)
+	driver, _, _ := newMockE2EDriver(t)
+	counter := &countingCheckpointStore{checkpointStore: driver.state.checkpoints}
+	driver.state.checkpoints = counter
+	claims := []*resourceapi.ResourceClaim{
+		allocatedClaim("a", "claim-a", "npu-0-0", nil),
+		allocatedClaim("b", "claim-b", "npu-0-0", nil),
+	}
+	var refs []kubeletplugin.NamespacedObject
+	for _, claim := range claims {
+		claim.Status.Allocation.Devices.Results[0].ConsumedCapacity = libvNPUConsumedCapacity("1Gi", 50)
+		refs = append(refs, kubeletplugin.NamespacedObject{
+			NamespacedName: types.NamespacedName{Namespace: claim.Namespace, Name: claim.Name}, UID: claim.UID,
+		})
+	}
+
+	prepared, err := driver.PrepareResourceClaims(context.Background(), claims)
+	require.NoError(t, err)
+	for _, claim := range claims {
+		require.NoError(t, prepared[claim.UID].Err)
+		assertPreparedClaimExists(t, driver.state, string(claim.UID))
+	}
+	assert.Equal(t, 1, counter.writes)
+
+	unprepared, err := driver.UnprepareResourceClaims(context.Background(), refs)
+	require.NoError(t, err)
+	for _, claim := range claims {
+		require.NoError(t, unprepared[claim.UID])
+		assertPreparedClaimMissing(t, driver.state, string(claim.UID))
+	}
+	assert.Equal(t, 2, counter.writes)
+}
+
+func TestKubeletCallCheckpointFailureRollsBackAllClaims(t *testing.T) {
+	enableHAMivNPUCore(t)
+	driver, _, cdiRoot := newMockE2EDriver(t)
+	driver.state.checkpoints = failingCheckpointStore{driver.state.checkpoints}
+	claims := []*resourceapi.ResourceClaim{
+		allocatedClaim("a", "claim-a", "npu-0-0", nil),
+		allocatedClaim("b", "claim-b", "npu-0-0", nil),
+	}
+	for _, claim := range claims {
+		claim.Status.Allocation.Devices.Results[0].ConsumedCapacity = libvNPUConsumedCapacity("1Gi", 50)
+	}
+
+	prepared, err := driver.PrepareResourceClaims(context.Background(), claims)
+	require.NoError(t, err)
+	for _, claim := range claims {
+		require.ErrorContains(t, prepared[claim.UID].Err, "injected checkpoint failure")
+		assert.False(t, claimSpecContains(t, cdiRoot, string(claim.UID)))
+		assert.NoDirExists(t, filepath.Join(driver.state.libvNPUHostPath, "containers", string(claim.UID)))
+	}
 }

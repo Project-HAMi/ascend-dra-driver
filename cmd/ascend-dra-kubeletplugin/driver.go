@@ -115,8 +115,9 @@ func (d *driver) PrepareResourceClaims(ctx context.Context, claims []*resourceap
 	klog.Infof("PrepareResourceClaims is called: number of claims: %d", len(claims))
 	result := make(map[types.UID]kubeletplugin.PrepareResult)
 
+	states := d.state.PrepareClaims(claims)
 	for _, claim := range claims {
-		result[claim.UID] = d.prepareResourceClaim(ctx, claim)
+		result[claim.UID] = d.prepareResult(claim, states[string(claim.UID)])
 	}
 
 	// After preparing resources, sync allocatable devices again and publish.
@@ -126,15 +127,14 @@ func (d *driver) PrepareResourceClaims(ctx context.Context, claims []*resourceap
 	return result, nil
 }
 
-func (d *driver) prepareResourceClaim(_ context.Context, claim *resourceapi.ResourceClaim) kubeletplugin.PrepareResult {
-	preparedPBs, err := d.state.Prepare(claim)
-	if err != nil {
+func (d *driver) prepareResult(claim *resourceapi.ResourceClaim, state PrepareResult) kubeletplugin.PrepareResult {
+	if state.Err != nil {
 		return kubeletplugin.PrepareResult{
-			Err: fmt.Errorf("error preparing devices for claim %v: %w", claim.UID, err),
+			Err: fmt.Errorf("error preparing devices for claim %v: %w", claim.UID, state.Err),
 		}
 	}
 	var prepared []kubeletplugin.Device
-	for _, preparedPB := range preparedPBs {
+	for _, preparedPB := range state.Devices {
 		prepared = append(prepared, kubeletplugin.Device{
 			Requests:     preparedPB.GetRequestNames(),
 			PoolName:     preparedPB.GetPoolName(),
@@ -151,22 +151,23 @@ func (d *driver) UnprepareResourceClaims(ctx context.Context, claims []kubeletpl
 	klog.Infof("UnprepareResourceClaims is called: number of claims: %d", len(claims))
 	result := make(map[types.UID]error)
 
+	claimUIDs := make([]string, 0, len(claims))
 	for _, claim := range claims {
-		result[claim.UID] = d.unprepareResourceClaim(ctx, claim)
+		claimUIDs = append(claimUIDs, string(claim.UID))
+	}
+	errs := d.state.UnprepareClaims(claimUIDs)
+	for _, claim := range claims {
+		if err := errs[string(claim.UID)]; err != nil {
+			result[claim.UID] = fmt.Errorf("error unpreparing devices for claim %v: %w", claim.UID, err)
+			continue
+		}
+		result[claim.UID] = nil
 	}
 
 	// After unpreparing resources, sync allocatable devices again and publish.
 	d.syncAllocatable()
 
 	return result, nil
-}
-
-func (d *driver) unprepareResourceClaim(_ context.Context, claim kubeletplugin.NamespacedObject) error {
-	if err := d.state.Unprepare(string(claim.UID)); err != nil {
-		return fmt.Errorf("error unpreparing devices for claim %v: %w", claim.UID, err)
-	}
-
-	return nil
 }
 
 func (d *driver) HandleError(ctx context.Context, err error, msg string) {
