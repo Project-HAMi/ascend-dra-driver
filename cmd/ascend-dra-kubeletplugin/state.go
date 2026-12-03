@@ -25,6 +25,7 @@ import (
 	"github.com/Project-HAMi/hami-dra-driver/pkg/consts"
 
 	configapi "github.com/Project-HAMi/hami-dra-driver/api/project-hami.io/resource/npu/v1alpha1"
+	"github.com/Project-HAMi/hami-dra-driver/pkg/bootid"
 	"github.com/Project-HAMi/hami-dra-driver/pkg/featuregates"
 	"github.com/Project-HAMi/hami-dra-driver/pkg/npuutil"
 
@@ -182,23 +183,53 @@ func NewDeviceState(config *Config) (*DeviceState, error) {
 		})
 	}
 
+	currentBootID, err := bootid.GetCurrentBootID()
+	if err != nil {
+		return nil, fmt.Errorf("read node boot id: %w", err)
+	}
+
 	if _, err := os.Stat(filepath.Join(config.DriverPluginPath(), DriverPluginCheckpointFile)); err == nil {
 		checkpoint, err := state.getCheckpoint()
 		if err != nil {
 			return nil, fmt.Errorf("restore prepared claims: %w", err)
 		}
-		state.setPreparedClaims(checkpoint.PreparedClaims)
-		if vnpuManager != nil {
-			if err := CreatePredefinedDeviceClasses(vnpuManager); err != nil {
-				log.Printf("Failed to create predefined DeviceClasses: %v", err)
+
+		switch action, storedBootID := reconcileCheckpoint(checkpoint.NodeBootID, currentBootID); action {
+		case checkpointKeep:
+			// Same boot: checkpoint is valid, restore prepared claims.
+			state.setPreparedClaims(checkpoint.PreparedClaims)
+			if vnpuManager != nil {
+				if err := CreatePredefinedDeviceClasses(vnpuManager); err != nil {
+					log.Printf("Failed to create predefined DeviceClasses: %v", err)
+				}
 			}
+			return state, nil
+		case checkpointInjectBootID:
+			// Legacy checkpoint without a boot ID: inject the current one and
+			// keep the prepared claims.
+			log.Printf("Existing checkpoint has no boot ID, injecting current %q", currentBootID)
+			checkpoint.NodeBootID = currentBootID
+			if err := state.putCheckpoint(checkpoint); err != nil {
+				return nil, fmt.Errorf("unable to update checkpoint with boot id: %v", err)
+			}
+			state.setPreparedClaims(checkpoint.PreparedClaims)
+			if vnpuManager != nil {
+				if err := CreatePredefinedDeviceClasses(vnpuManager); err != nil {
+					log.Printf("Failed to create predefined DeviceClasses: %v", err)
+				}
+			}
+			return state, nil
+		case checkpointInvalidate:
+			// Different boot: node rebooted, CDI specs are gone. Invalidate the
+			// checkpoint and fall through to create a fresh empty one.
+			log.Printf("Invalidating checkpoint: stored boot ID %q != current %q", storedBootID, currentBootID)
 		}
-		return state, nil
 	} else if !os.IsNotExist(err) {
 		return nil, fmt.Errorf("unable to stat checkpoint: %v", err)
 	}
 
 	checkpoint := newCheckpointState()
+	checkpoint.NodeBootID = currentBootID
 	if err := state.putCheckpoint(checkpoint); err != nil {
 		return nil, fmt.Errorf("unable to sync to checkpoint: %v", err)
 	}
@@ -1255,4 +1286,25 @@ func (s *DeviceState) UpdateAllocatableDevice(deviceName string, physicalNpu *Ph
 	s.allocatable[deviceName] = device
 	log.Printf("Added new allocatable NPU device: %s, Type: %s, Model: %s", deviceName, sliceType, physicalNpu.ModelName)
 	return true
+}
+
+// checkpointAction says what to do with an on-disk checkpoint relative to the
+// current node boot ID.
+type checkpointAction int
+
+const (
+	checkpointKeep checkpointAction = iota
+	checkpointInjectBootID
+	checkpointInvalidate
+)
+
+func reconcileCheckpoint(storedBootID, currentBootID string) (checkpointAction, string) {
+	switch {
+	case storedBootID == "":
+		return checkpointInjectBootID, ""
+	case storedBootID == currentBootID:
+		return checkpointKeep, ""
+	default:
+		return checkpointInvalidate, storedBootID
+	}
 }
