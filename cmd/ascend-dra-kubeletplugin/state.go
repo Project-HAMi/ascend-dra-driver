@@ -327,6 +327,11 @@ func (s *DeviceState) prepareClaim(preparedClaims PreparedClaims, claim *resourc
 				return nil, err
 			}
 		}
+		// The checkpoint outlives CDI specs across some restarts, so the
+		// cached device IDs are only usable once the spec file is back.
+		if err := s.cdi.EnsureClaimSpecFile(claimUID, preparedClaims[claimUID]); err != nil {
+			return nil, fmt.Errorf("unable to ensure CDI spec file for claim: %v", err)
+		}
 		return preparedClaims[claimUID].GetDevices(), nil
 	}
 

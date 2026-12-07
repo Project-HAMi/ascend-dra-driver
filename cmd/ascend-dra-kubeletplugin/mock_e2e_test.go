@@ -179,6 +179,25 @@ func TestMockDRAPrepareRejectsUnallocatedClaim(t *testing.T) {
 	assertPreparedClaimMissing(t, driver.state, "uid-unallocated")
 }
 
+func TestMockDRAPrepareRegeneratesMissingClaimSpecFile(t *testing.T) {
+	driver, _, cdiRoot := newMockE2EDriver(t)
+	claim := allocatedClaim("claim-recreate", "uid-recreate", "npu-0-0", nil)
+
+	devices, err := driver.state.Prepare(claim)
+	require.NoError(t, err)
+	require.Len(t, devices, 1)
+	originalSpec := claimSpecContent(t, cdiRoot, string(claim.UID))
+
+	specPath := driver.state.cdi.claimSpecPath(string(claim.UID))
+	require.NoError(t, os.Remove(specPath))
+	require.False(t, claimSpecContains(t, cdiRoot, string(claim.UID)))
+
+	devices, err = driver.state.Prepare(claim)
+	require.NoError(t, err)
+	require.Len(t, devices, 1)
+	assert.Equal(t, originalSpec, claimSpecContent(t, cdiRoot, string(claim.UID)))
+}
+
 func newMockE2EDriver(t *testing.T) (*driver, *fakePluginHelper, string) {
 	t.Helper()
 	t.Setenv("NODE_NAME", mockE2ENodeName)
