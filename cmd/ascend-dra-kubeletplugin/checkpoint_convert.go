@@ -61,6 +61,7 @@ func (s *DeviceState) putCheckpoint(state *CheckpointState) error {
 // form the driver works with.
 type CheckpointState struct {
 	PreparedClaims PreparedClaims
+	NodeBootID     string
 }
 
 func newCheckpointState() *CheckpointState {
@@ -68,7 +69,7 @@ func newCheckpointState() *CheckpointState {
 }
 
 func checkpointStateToAPI(state *CheckpointState) *checkpointapi.Checkpoint {
-	checkpoint := &checkpointapi.Checkpoint{}
+	checkpoint := &checkpointapi.Checkpoint{NodeBootID: state.NodeBootID}
 	for _, uid := range slices.Sorted(maps.Keys(state.PreparedClaims)) {
 		claim := checkpointapi.PreparedClaim{UID: types.UID(uid)}
 		for _, pd := range state.PreparedClaims[uid] {
@@ -96,6 +97,7 @@ func preparedDeviceToAPI(pd *PreparedDevice) checkpointapi.PreparedDevice {
 
 func checkpointStateFromAPI(checkpoint *checkpointapi.Checkpoint) *CheckpointState {
 	state := newCheckpointState()
+	state.NodeBootID = checkpoint.NodeBootID
 	for _, claim := range checkpoint.PreparedClaims {
 		devices := make(PreparedDevices, 0, len(claim.Devices))
 		for i := range claim.Devices {
